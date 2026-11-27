@@ -16,7 +16,7 @@ name = "aimarket-mcp"
 # Bumped because the tree diverged from the published 0.3.0 wheel: `pip install
 # aimarket-mcp==0.3.0` served code this tree had already moved past, at the same version
 # string, so every fix in it was unpublishable and unreachable.
-version = "0.6.4"
+version = "0.7.0"
 description = "alexar76 ecosystem MCP gateway — SSRF-hardened web fetch/search + Metis verify (stdio + HTTP)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -24,15 +24,14 @@ requires-python = ">=3.10"
 authors = [{ name = "alexar76", email = "publish@alexar76.dev" }]
 keywords = ["mcp", "aimarket", "web-fetch", "web-search", "metis", "stdio"]
 dependencies = [
-    # <2, not <4. mcp 2.0.0 removed `mcp.server.fastmcp` — the module this server is built
-    # on — so the console script died on import for anyone installing after that release,
-    # while an existing install with 1.x kept working. The old ceiling was optimism about
-    # a major version that had not shipped yet; this one states what is actually tested.
-    # Raise it deliberately, after porting to whatever replaces FastMCP in 2.x.
-    "mcp>=1.30.0,<2",
+    # The 2.x SDK: `MCPServer` replaced `FastMCP` (mcp 2.0.0 removed `mcp.server.fastmcp`), and
+    # it is the line that speaks MCP 2026-07-28 next to the handshake revisions. The floor is
+    # the release this server was ported and checked on; the ceiling is the next major, which
+    # has not shipped. Raise either deliberately, after running scripts/prerelease.py.
+    "mcp>=2.3.0,<3",
     "httpx>=0.27.1,<1",
-    # MCP 1.30 needs Pydantic >=2.11 on Python <3.14 and >=2.12 on newer
-    # Python. Keep every declared minimum jointly installable for prerelease checks.
+    # mcp 2.3 needs Pydantic >=2.12. Keep every declared minimum jointly installable for
+    # prerelease checks.
     "pydantic>=2.12.0,<3",
     "starlette>=1.3.1,<2",
     "uvicorn>=0.31.1,<1",
@@ -45,7 +44,7 @@ Documentation = "https://github.com/alexar76/aimarket-mcp#readme"
 Issues = "https://github.com/alexar76/aimarket-mcp/issues"
 
 [project.scripts]
-# Glama runs: mcp-proxy -- aimarket-mcp  → must be stdio (FastMCP), not HTTP.
+# Glama runs: mcp-proxy -- aimarket-mcp  → must be the stdio server, not HTTP.
 aimarket-mcp = "aimarket_mcp.stdio_server:main"
 aimarket-mcp-http = "aimarket_mcp.server:main"
 aimarket-mcp-stdio = "aimarket_mcp.stdio_server:main"

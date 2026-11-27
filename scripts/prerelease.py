@@ -22,6 +22,9 @@ upload, and each was invisible to the check that came before it.
 
 So: a clean resolver, a real subprocess, a real protocol handshake, and a real federated
 call — every time, not one new one per release.
+
+Since 0.7.0 the server answers two protocol eras (the `initialize` handshake and MCP
+2026-07-28, which has none), so the subprocess is driven once in each.
 """
 
 from __future__ import annotations
@@ -36,13 +39,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_TOOLS = {
-    "web_fetch_tool",
-    "web_search_tool",
-    "metis_verify_tool",
-    "market_search_tool",
-    "market_invoke_tool",
-}
+EXPECTED_TOOLS = {"web_fetch", "web_search", "metis_verify", "market_search", "market_invoke", "market_status"}
+MODERN_PROTOCOL = "2026-07-28"
 # A federated capability on the public hub, with the ids market_search reports for it.
 FEDERATED_PROBE = {
     "capability_id": "kantor.transport@v1",
@@ -108,29 +106,82 @@ def build() -> Path:
     return wheels[0]
 
 
+# What a host does, without the SDK's client in between: JSON-RPC lines over the console
+# script's stdio. Two processes, one per era, because a 2026-07-28 client never sends
+# `initialize` and a handshake client never sends `server/discover`.
+DRIVER = r'''
+import json, select, subprocess, sys, time
+
+PROBE = json.loads(sys.argv[1])
+META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "prerelease", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {}}
+
+
+def talk(messages, wait=120):
+    p = subprocess.Popen(["aimarket-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    out = {}
+    try:
+        for m in messages:
+            p.stdin.write(json.dumps(m) + "\n"); p.stdin.flush()
+            if "id" not in m:
+                continue
+            end = time.time() + wait
+            while time.time() < end and p.poll() is None:
+                if not select.select([p.stdout], [], [], 0.5)[0]:
+                    continue
+                line = p.stdout.readline()
+                if not line:
+                    break
+                try:
+                    reply = json.loads(line)
+                except ValueError:
+                    continue
+                if reply.get("id") == m["id"]:
+                    out[m["id"]] = reply
+                    break
+    finally:
+        p.stdin.close(); p.terminate()
+        try:
+            p.wait(5)
+        except Exception:
+            p.kill()
+    return out
+
+
+def rpc(i, method, params=None):
+    return {"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}
+
+
+old = talk([
+    rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                          "clientInfo": {"name": "prerelease", "version": "1"}}),
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    rpc(2, "tools/list"),
+    rpc(3, "tools/call", {"name": "market_search",
+                          "arguments": {"intent": "optimal transport between distributions", "limit": 2}}),
+    rpc(4, "tools/call", {"name": "market_invoke", "arguments": PROBE}),
+])
+new = talk([rpc(1, "server/discover", {"_meta": META}), rpc(2, "tools/list", {"_meta": META})])
+text = lambda r: r["result"]["content"][0]["text"]
+print(json.dumps({
+    "version": old[1]["result"]["serverInfo"]["version"],
+    "handshake": old[1]["result"]["protocolVersion"],
+    "tools": [t["name"] for t in old[2]["result"]["tools"]],
+    "search": text(old[3]), "invoke": text(old[4]),
+    "discover": new.get(1, {}).get("result") or new.get(1),
+    "modern_tools": [t["name"] for t in (new.get(2, {}).get("result") or {}).get("tools", [])],
+}))
+'''
+
+
 def drive(venv: Path, ver: str, label: str) -> None:
-    """Start the installed console script and speak MCP to it, as a host would."""
+    """Start the installed console script and speak MCP to it, as a host of either era would."""
     driver = venv / "driver.py"
-    driver.write_text(
-        "import asyncio, json, sys\n"
-        "from mcp import ClientSession, StdioServerParameters\n"
-        "from mcp.client.stdio import stdio_client\n"
-        "async def main():\n"
-        "    async with stdio_client(StdioServerParameters(command='aimarket-mcp', args=[])) as (r, w):\n"
-        "        async with ClientSession(r, w) as s:\n"
-        "            init = await s.initialize()\n"
-        "            tools = [t.name for t in (await s.list_tools()).tools]\n"
-        "            search = (await s.call_tool('market_search_tool',\n"
-        "                {'intent': 'optimal transport between distributions', 'limit': 2})).content[0].text\n"
-        f"            probe = {FEDERATED_PROBE!r}\n"
-        "            inv = (await s.call_tool('market_invoke_tool', probe)).content[0].text\n"
-        "            print(json.dumps({'version': init.serverInfo.version, 'tools': tools,\n"
-        "                              'search': search, 'invoke': inv}))\n"
-        "asyncio.run(main())\n"
-    )
+    driver.write_text(DRIVER)
     env_path = f"{venv / 'bin'}:{__import__('os').environ['PATH']}"
-    r = subprocess.run([str(venv / "bin" / "python"), str(driver)],
-                       capture_output=True, text=True, timeout=300,
+    r = subprocess.run([str(venv / "bin" / "python"), str(driver), json.dumps(FEDERATED_PROBE)],
+                       capture_output=True, text=True, timeout=600,
                        env={**__import__("os").environ, "PATH": env_path})
     if r.returncode != 0:
         check(False, f"{label}: server runs over stdio", r.stderr.strip()[-300:])
@@ -138,8 +189,17 @@ def drive(venv: Path, ver: str, label: str) -> None:
     out = json.loads(r.stdout.strip().splitlines()[-1])
 
     check(out["version"] == ver, f"{label}: serverInfo reports {ver}", out["version"])
-    check(set(out["tools"]) == EXPECTED_TOOLS, f"{label}: five tools exposed",
+    check(set(out["tools"]) == EXPECTED_TOOLS, f"{label}: six tools exposed",
           str(sorted(set(EXPECTED_TOOLS) ^ set(out["tools"]))))
+    check(out["handshake"] == "2025-06-18", f"{label}: the initialize handshake still answers", out["handshake"])
+    # MCP 2026-07-28: no handshake, the server is asked what it speaks.
+    found = out["discover"] if isinstance(out["discover"], dict) else {}
+    check(MODERN_PROTOCOL in (found.get("supportedVersions") or []),
+          f"{label}: server/discover lists {MODERN_PROTOCOL}", json.dumps(out["discover"])[:200])
+    announced = ((found.get("_meta") or {}).get("io.modelcontextprotocol/serverInfo") or {}).get("version")
+    check(announced == ver, f"{label}: server/discover reports {ver}", str(announced))
+    check(out["modern_tools"] == out["tools"], f"{label}: the same tool list in both eras",
+          str(sorted(set(out["modern_tools"]) ^ set(out["tools"]))))
     check("source_hub=" in out["search"], f"{label}: search surfaces source_hub")
     # The federated call is the one that matters: it exercises source_hub forwarding, the
     # output/result shape, and the live hub in one go.

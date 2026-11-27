@@ -34,8 +34,10 @@
 **One MCP gateway. Six hardened tools. Shared by Metis, ARGUS, and the ecosystem.**
 
 Transport: **stdio** (`aimarket_mcp/stdio_server.py`) for Glama / Claude Desktop / Cursor, built with the
-official **Model Context Protocol** Python SDK ([`mcp`](https://github.com/modelcontextprotocol/python-sdk), `FastMCP`).
+official **Model Context Protocol** Python SDK 2.x ([`mcp`](https://github.com/modelcontextprotocol/python-sdk), `MCPServer`).
 Also ships **Streamable-HTTP** on `:9090` for self-hosted deployments (`aimarket-mcp-http`, Docker Compose).
+Both transports answer **MCP 2026-07-28** (`server/discover`, no handshake) and keep the `initialize`
+handshake for older clients.
 
 | Item | Location |
 |------|----------|

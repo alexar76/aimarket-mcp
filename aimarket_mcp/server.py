@@ -4,6 +4,10 @@ Speaks MCP over Streamable-HTTP (JSON-RPC 2.0 POST, SSE-`data:`-framed response,
 Mcp-Session-Id header) — the exact protocol Metis's MCP client and ARGUS already talk, so
 no external SDK is needed. Every tool call runs behind the vendored security core
 (SSRF + output sanitization) and optional bearer auth.
+
+It also answers MCP 2026-07-28, which has no handshake: a request that names its protocol
+version in `_meta` (or asks `server/discover`) is validated and answered on its own with a
+plain JSON body. Handshake clients are answered exactly as before.
 """
 from __future__ import annotations
 
@@ -24,12 +28,18 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from . import __version__
+from . import __version__, modern
 from .tools import TOOLS, TOOLS_BY_NAME, bind_visitor, release_visitor
 
 SERVER_NAME = "aimarket-mcp"
 SERVER_VERSION = __version__
 PROTOCOL_VERSION = "2025-03-26"
+#: Every revision this transport answers, newest first: per-request metadata, then the handshake.
+EVERY_PROTOCOL_VERSION = (*modern.MODERN_PROTOCOL_VERSIONS, PROTOCOL_VERSION)
+# How long a 2026-07-28 client may keep an answer. The tool list is fixed for a release and
+# the same for every caller, so both are cacheable by anyone.
+_MODERN_LIST_TTL_MS = 300_000
+_MODERN_DISCOVER_TTL_MS = 300_000
 
 _API_KEY = os.environ.get("AIMARKET_MCP_KEY", "")
 
@@ -332,6 +342,9 @@ async def handle_rpc(request: Request) -> Response:
     if not isinstance(msg, dict):
         return _sse(_err(None, -32600, "Invalid Request"))
 
+    if modern.is_modern(msg, request.headers):
+        return await _modern(msg, request)
+
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
@@ -352,29 +365,68 @@ async def handle_rpc(request: Request) -> Response:
         return _sse(_ok(req_id, {}))
 
     if method == "tools/list":
-        tools = [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
-                 for t in TOOLS]
-        return _sse(_ok(req_id, {"tools": tools}))
+        return _sse(_ok(req_id, {"tools": _tool_list()}))
 
     if method == "tools/call":
-        name = params.get("name")
-        arguments = params.get("arguments") or {}
-        tool = TOOLS_BY_NAME.get(name)
+        tool = TOOLS_BY_NAME.get(params.get("name"))
         if not tool:
-            return _sse(_err(req_id, -32602, f"Unknown tool: {name}"))
-        # Each request runs in its own task, so the bound identity cannot leak into a
-        # concurrent caller's invoke; released explicitly so a reused task cannot inherit it.
-        token = bind_visitor(_visitor_for(request, request.headers.get("mcp-session-id", "")))
-        try:
-            text = await tool["handler"](arguments)
-            return _sse(_ok(req_id, {"content": [{"type": "text", "text": text}], "isError": False}))
-        except Exception as e:  # tool failure is returned as an isError result, not a transport error
-            return _sse(_ok(req_id, {"content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
-                                     "isError": True}))
-        finally:
-            release_visitor(token)
+            return _sse(_err(req_id, -32602, f"Unknown tool: {params.get('name')}"))
+        return _sse(_ok(req_id, await _call(tool, params.get("arguments") or {}, request)))
 
     return _sse(_err(req_id, -32601, f"Method not found: {method}"))
+
+
+def _tool_list() -> list:
+    return [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
+            for t in TOOLS]
+
+
+async def _call(tool: Dict[str, Any], arguments: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    """Run one tool; a failure is an isError result, not a transport error."""
+    # Each request runs in its own task, so the bound identity cannot leak into a
+    # concurrent caller's invoke; released explicitly so a reused task cannot inherit it.
+    token = bind_visitor(_visitor_for(request, request.headers.get("mcp-session-id", "")))
+    try:
+        text = await tool["handler"](arguments)
+        return {"content": [{"type": "text", "text": text}], "isError": False}
+    except Exception as e:
+        return {"content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}], "isError": True}
+    finally:
+        release_visitor(token)
+
+
+async def _modern(msg: Dict[str, Any], request: Request) -> Response:
+    """One MCP 2026-07-28 request: no session, a plain JSON body, the refusals the revision names."""
+    req_id = msg.get("id")
+    try:
+        modern.check(msg, request.headers, supported=EVERY_PROTOCOL_VERSION)
+    except modern.Refusal as refusal:
+        return JSONResponse(refusal.body(req_id), status_code=refusal.status)
+    method = msg["method"]
+    params = msg.get("params") or {}
+    if req_id is None:                     # a notification: accepted, nothing to answer
+        return Response(status_code=202)
+
+    def done(result: Dict[str, Any], ttl_ms: int = 0) -> Response:
+        return JSONResponse(_ok(req_id, modern.finish(
+            result, method, server_name=SERVER_NAME, server_version=SERVER_VERSION,
+            ttl_ms=ttl_ms, cache_scope="public")))
+
+    if method == "server/discover":
+        return done({"supportedVersions": list(EVERY_PROTOCOL_VERSION), "capabilities": {"tools": {}}},
+                    _MODERN_DISCOVER_TTL_MS)
+    if method == "tools/list":
+        return done({"tools": _tool_list()}, _MODERN_LIST_TTL_MS)
+    if method == "tools/call":
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            return JSONResponse(_err(req_id, -32602, "Invalid params: arguments must be an object"))
+        tool = TOOLS_BY_NAME.get(params.get("name"))
+        if not tool:
+            return JSONResponse(_err(req_id, -32602, f"Unknown tool: {params.get('name')}"))
+        return done(await _call(tool, arguments or {}, request))
+    # `initialize`, `ping` and the session methods are not part of this revision.
+    return JSONResponse(_err(req_id, -32601, f"Method not found: {str(method)[:60]}"), status_code=404)
 
 
 async def handle_get(request: Request) -> Response:
@@ -400,6 +452,7 @@ async def health(request: Request) -> Response:
     return JSONResponse({"status": "ok", "service": SERVER_NAME, "version": SERVER_VERSION,
                          "tools": [t["name"] for t in TOOLS], "auth": bool(_API_KEY),
                          "public": _PUBLIC, "protocol": PROTOCOL_VERSION,
+                         "protocols": list(EVERY_PROTOCOL_VERSION),
                          "hub": os.environ.get("AIMARKET_HUB_URL", "https://modelmarket.dev")})
 
 
@@ -411,7 +464,8 @@ _middleware = [
         CORSMiddleware,
         allow_origins=["*"],
         allow_methods=["POST", "GET", "DELETE", "OPTIONS"],
-        allow_headers=["authorization", "content-type", "mcp-session-id", "mcp-protocol-version"],
+        allow_headers=["authorization", "content-type", "mcp-session-id", "mcp-protocol-version",
+                       "mcp-method", "mcp-name"],
         expose_headers=["Mcp-Session-Id"],
         max_age=86400,
     )

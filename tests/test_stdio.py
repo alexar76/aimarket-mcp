@@ -13,8 +13,7 @@ def test_stdio_module_imports():
 def test_stdio_tools_registered():
     from aimarket_mcp import stdio_server as stdio
 
-    tools = stdio.mcp._tool_manager._tools  # FastMCP internal registry
-    names = set(tools.keys())
+    names = {tool.name for tool in stdio.mcp._tool_manager.list_tools()}
     # The same names the HTTP gateway, the README and every tool description use: a
     # description that says "call market_search first" must name a tool that exists here.
     assert names == {
@@ -27,13 +26,16 @@ def test_every_stdio_tool_has_a_title_hints_and_the_shared_description():
     from aimarket_mcp import stdio_server as stdio
     from aimarket_mcp.tools import TOOLS_BY_NAME
 
-    for name, tool in stdio.mcp._tool_manager._tools.items():
+    for tool in stdio.mcp._tool_manager.list_tools():
+        name = tool.name
         assert tool.description == TOOLS_BY_NAME[name]["description"], name
-        ann = tool.annotations
-        assert ann is not None and ann.title, name
-        assert ann.destructiveHint is False, name
+        assert tool.annotations is not None, name
+        # As a client reads them: the wire names, whatever the SDK calls its attributes.
+        ann = tool.annotations.model_dump(by_alias=True)
+        assert ann["title"], name
+        assert ann["destructiveHint"] is False, name
         # Only market_invoke can act or spend; everything else only reads.
-        assert ann.readOnlyHint is (name != "market_invoke"), name
+        assert ann["readOnlyHint"] is (name != "market_invoke"), name
 
 
 

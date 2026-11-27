@@ -50,6 +50,5 @@ async def test_http_serverinfo_and_health_announce_pyproject_version():
 
 
 def test_stdio_serverinfo_announces_pyproject_version():
-    # What the lowlevel Server hands the client in the initialize result.
-    opts = stdio_server.mcp._mcp_server.create_initialization_options()
-    assert opts.server_version == _declared()
+    # What the SDK hands a client as serverInfo, in `initialize` and in `server/discover`.
+    assert stdio_server.mcp.version == _declared()
