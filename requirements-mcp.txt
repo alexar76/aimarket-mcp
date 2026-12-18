@@ -1,3 +1,11 @@
 mcp>=2.3.0,<3
-httpx>=0.27.1
+httpx>=0.28.0
 pydantic>=2.12.0
+# Same floors as pyproject.toml: lowest versions with no published advisory (OSV, 2026-12-18).
+certifi>=2026.10.18
+anyio>=4.14.2
+cryptography>=50.0.0
+httpx2>=2.12.0
+opentelemetry-api>=1.45.2
+pyjwt>=2.15.0
+python-multipart>=0.0.31

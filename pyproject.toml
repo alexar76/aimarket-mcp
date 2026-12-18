@@ -16,7 +16,7 @@ name = "aimarket-mcp"
 # Bumped because the tree diverged from the published 0.3.0 wheel: `pip install
 # aimarket-mcp==0.3.0` served code this tree had already moved past, at the same version
 # string, so every fix in it was unpublishable and unreachable.
-version = "0.7.0"
+version = "0.7.1"
 description = "alexar76 ecosystem MCP gateway — SSRF-hardened web fetch/search + Metis verify (stdio + HTTP)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -29,12 +29,24 @@ dependencies = [
     # the release this server was ported and checked on; the ceiling is the next major, which
     # has not shipped. Raise either deliberately, after running scripts/prerelease.py.
     "mcp>=2.3.0,<3",
-    "httpx>=0.27.1,<1",
+    "httpx>=0.28.0,<1",
     # mcp 2.3 needs Pydantic >=2.12. Keep every declared minimum jointly installable for
     # prerelease checks.
     "pydantic>=2.12.0,<3",
     "starlette>=1.3.1,<2",
     "uvicorn>=0.31.1,<1",
+    # Lowest versions with no published advisory (checked against OSV on 2026-12-18). With the ranges
+    # above alone, the lowest installation the resolver may pick held 83 known advisories in seven
+    # packages, and package scanners report the range, not what an install happens to get; a
+    # floor raised here never forces anything newer than a fresh install resolves to today.
+    # httpx >= 0.28: 0.27.1 pulls sniffio 0.0.0, which has no project file and cannot be built.
+    "certifi>=2026.10.18",          # GHSA-6q48-6c7w-9gw2 (emSign roots)
+    "anyio>=4.14.2",
+    "cryptography>=50.0.0",
+    "httpx2>=2.12.0",
+    "opentelemetry-api>=1.45.2",
+    "pyjwt>=2.15.0",
+    "python-multipart>=0.0.31",
 ]
 
 [project.urls]

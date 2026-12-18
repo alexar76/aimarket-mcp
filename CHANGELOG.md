@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-18
+
+### Security
+
+- Floors for the dependencies whose lowest allowed versions had published advisories. With the ranges of 0.7.0 alone, the lowest installation a resolver could pick held 83 known advisories in seven packages (anyio, cryptography, httpx2, opentelemetry-api, pyjwt, python-multipart, zipp), and package scanners rate the declared range rather than what an install happens to get: one listed GHSA-6q48-6c7w-9gw2 (certifi with the emSign roots) against 0.7.0. New minimums, each the first release with no advisory in OSV on 2026-12-18: certifi 2026.10.18, anyio 4.14.2, cryptography 50.0.0, httpx2 2.12.0, opentelemetry-api 1.45.2, pyjwt 2.15.0, python-multipart 0.0.31. A fresh install already resolved to newer versions, so it does not change.
+- `httpx>=0.28.0` (was 0.27.1): 0.27.1 pulls `sniffio` 0.0.0, which has no project file and cannot be built, so the lowest declared installation could not be made at all.
+
+No code or tool definition changed.
+
 ## [0.7.0] - 2026-11-26
 
 ### Added
