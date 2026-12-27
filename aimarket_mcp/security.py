@@ -40,6 +40,12 @@ def _non_public(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if (addr.is_private or addr.is_loopback or addr.is_link_local
             or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
         return True
+    # And everything else that is not a global address. Python does not call the shared
+    # address space 100.64.0.0/10 private, so web_fetch reached carrier-grade NAT, the
+    # addresses of an overlay network the server is on, and 100.100.100.200, a cloud's
+    # metadata address. WARDEN's rule for the same question already refused that range.
+    if not addr.is_global:
+        return True
     if addr.version == 6:
         embedded = addr.ipv4_mapped or addr.sixtofour
         if embedded is None and addr in _NAT64:
@@ -269,6 +275,9 @@ async def safe_post(url: str, *, data=None, json=None, timeout: float = 30.0,
 
 
 _ROLE_MARKER = re.compile(r"\[\s*(system|assistant|user|human|ai)\s*\]\s*", re.I)
+# The boundary itself, written by the content: `</untrusted>`, with spaces or attributes, and
+# the entity-escaped form a page can carry through tag stripping.
+_BOUNDARY_TAG = re.compile(r"(?:<|&lt;|&#0*60;|&#x0*3c;)\s*/?\s*untrusted\b[^<>]{0,200}?(?:>|&gt;|&#0*62;|&#x0*3e;)", re.I)
 
 
 def sanitize_tool_output(output: str, *, max_length: int = _MAX_TOOL_OUTPUT) -> str:
@@ -279,6 +288,10 @@ def sanitize_tool_output(output: str, *, max_length: int = _MAX_TOOL_OUTPUT) -> 
         text = text[:max_length] + "\n…[truncated]"
     for _ in range(8):                       # fixpoint — nested markers can't reconstruct
         stripped = _ROLE_MARKER.sub("", text)
+        # The model is told that what sits inside <untrusted>…</untrusted> is data. Content
+        # holding a literal `</untrusted>` closed the boundary itself and put its next
+        # sentence after it, where the model had been told the untrusted part was over.
+        stripped = _BOUNDARY_TAG.sub("(untrusted tag removed)", stripped)
         if stripped == text:
             break
         text = stripped

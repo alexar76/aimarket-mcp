@@ -10,9 +10,11 @@ Namespaces:
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import os
 import re
+import time
 import urllib.parse
 import uuid
 from typing import Any, Dict, List
@@ -259,8 +261,29 @@ async def market_invoke(args: Dict[str, Any]) -> str:
     short = None
     if API_KEY:
         # A key is a customer: no visitor header, or the hub serves the call free on the trial.
-        resp = await safe_post(url, json=body, headers={**base, "X-API-Key": API_KEY})
+        fingerprint, idem_key = _idempotency_for(body)
+        try:
+            resp = await safe_post(url, json=body, headers={
+                **base, "X-API-Key": API_KEY, "Idempotency-Key": idem_key})
+        except httpx.HTTPError:
+            # The paid call went out and no answer came back: it may have run and been
+            # charged. Without a key on the request, calling again was a second purchase.
+            # The same arguments now go out under the same key, and the hub answers with the
+            # first result instead of running and charging again.
+            _UNANSWERED[fingerprint] = (idem_key, time.time())
+            return sanitize_tool_output(
+                f"{capability_id}: the hub did not answer in time, so it is not known whether the "
+                "call ran and was charged. Calling market_invoke again with exactly the same "
+                "arguments is safe: the hub returns the first result and does not charge twice.")
         answer = _answer(resp)
+        if resp.status_code == 409 and answer.get("error") in ("idempotency_in_progress", "idempotency_outcome_unknown"):
+            _UNANSWERED[fingerprint] = (idem_key, time.time())
+            return sanitize_tool_output(
+                f"{capability_id}: the earlier call with these arguments "
+                + ("is still running at the hub; call again in a moment with the same arguments."
+                   if answer.get("error") == "idempotency_in_progress" else
+                   "never finished at the hub. market_status shows the balance, which says whether it was charged."))
+        _UNANSWERED.pop(fingerprint, None)
         if resp.status_code == 401:
             return sanitize_tool_output(
                 f"AIMARKET_API_KEY is not a key of {HUB_URL} (or it was disabled). Fix it in this "
@@ -277,6 +300,28 @@ async def market_invoke(args: Dict[str, Any]) -> str:
     if resp.status_code == 402 or trial_spent:
         return sanitize_tool_output(_payment_wall(capability_id, answer, short))
     return _render(capability_id, resp.status_code, answer)
+
+
+#: Paid calls that went out and got no answer: request fingerprint -> (Idempotency-Key, when).
+#: The next call with the same arguments reuses the key. Every other call gets a new key, so
+#: two calls the model means as two (two draws of a random number) are two purchases.
+_UNANSWERED: Dict[str, tuple] = {}
+_UNANSWERED_KEPT_S = 15 * 60.0
+_UNANSWERED_MAX = 256
+
+
+def _idempotency_for(body: Dict[str, Any]) -> tuple:
+    """(fingerprint of the request, the Idempotency-Key to send with it)."""
+    now = time.time()
+    for stale in [fp for fp, (_key, at) in _UNANSWERED.items() if now - at > _UNANSWERED_KEPT_S]:
+        _UNANSWERED.pop(stale, None)
+    while len(_UNANSWERED) > _UNANSWERED_MAX:
+        _UNANSWERED.pop(next(iter(_UNANSWERED)))
+    fingerprint = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    kept = _UNANSWERED.get(fingerprint)
+    return fingerprint, (kept[0] if kept else "mcp-" + uuid.uuid4().hex)
 
 
 async def market_status(args: Dict[str, Any]) -> str:
@@ -304,8 +349,12 @@ async def market_status(args: Dict[str, Any]) -> str:
             out["prepaid_balance_usd"] = ab.get("balance_usd") if a.status_code == 200 else f"key refused (HTTP {a.status_code})"
         except httpx.HTTPError:
             out["prepaid_balance_usd"] = "unknown (the hub did not answer)"
-    out["next_step"] = ("market_invoke runs on the free trial while free_trial.remaining > 0"
-                        + (", then on the prepaid balance." if API_KEY else
+    # With a key the balance pays first and the trial covers what it cannot: the text used to
+    # say the trial is spent first, and a caller with a funded key was charged from call one.
+    out["next_step"] = (("market_invoke pays from the prepaid balance; when the balance is short, the "
+                         "free trial covers the call while free_trial.remaining > 0." if API_KEY else
+                         "market_invoke runs on the free trial while free_trial.remaining > 0")
+                        + ("" if API_KEY else
                            f"; after that, set AIMARKET_API_KEY (a key from {HUB_URL}/start, topped up with USDC)."))
     return sanitize_tool_output(json.dumps(out, ensure_ascii=False, indent=2))
 
@@ -457,9 +506,10 @@ TOOLS: List[Dict[str, Any]] = [
             "Run one capability found with market_search and return its result plus the nonce of "
             "the hub-signed receipt, so the result can be checked against the hub's public key. "
             "Use only capability_id/product_id/source_hub values market_search returned. Payment: "
-            "a few free trial invokes per installation (see market_status for what is left), then "
-            "the prepaid balance of AIMARKET_API_KEY (a key from the hub's /start page, topped up "
-            "with USDC); listings sold only on chain need x402. When nothing can pay, it says what "
+            "with AIMARKET_API_KEY set (a key from the hub's /start page, topped up with USDC) the "
+            "prepaid balance pays, and a few free trial invokes per installation cover a call the "
+            "balance cannot; without a key the free trial pays (see market_status for what is "
+            "left); listings sold only on chain need x402. When nothing can pay, it says what "
             "the call costs and how to pay instead of inventing a result. Side effects are the "
             "capability's own: most listings are read-only lookups, but some act (e.g. set a "
             "timer that calls back a URL) — read the market_search name first and ask the user before "
