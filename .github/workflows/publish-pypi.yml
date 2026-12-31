@@ -1,7 +1,7 @@
 name: Publish to PyPI
 
 # One-time: PyPI → Publishing → trusted publisher
-#   project: aimarket-mcp, owner: alexar76, repo: aimarket-mcp, workflow: publish-pypi.yml
+#   project: aimarket-mcp, owner: alexar76, repo: aimarket-mcp, workflow: publish-pypi.yml, environment: release
 
 on:
   release:
